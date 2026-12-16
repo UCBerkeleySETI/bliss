@@ -15,7 +15,7 @@
 
 namespace bliss {
 
-using rfi = std::map<flag_values, uint8_t>; // TODO: not so elegant, but OKish?
+using rfi = std::map<flag_values, uint32_t>; // Counts may exceed 255 when desmearing.
 
 
 /**
@@ -45,5 +45,9 @@ observation_target hit_search(observation_target dedrifted_target, hit_search_op
  * The returned cadence is a copy of the given cadence with hits set inside each scan
  */
 cadence hit_search(cadence dedrifted_cadence, hit_search_options options = {});
+
+// Produce hits directly when callers do not need the intermediate drift plane.
+observation_target search_hits(observation_target target, integrate_drifts_options integration,
+                               hit_search_options search);
 
 } // namespace bliss

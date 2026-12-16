@@ -9,12 +9,27 @@
 #include <fmt/format.h>
 #include <fmt/ranges.h>
 
+#include <limits>
 #include <cmath>
 
 using namespace bliss;
 
 coarse_channel bliss::normalize(coarse_channel cc) {
     auto data = cc.data();
+    if (data.device().device_type == kDLCPU && data.dtype() == bland::ndarray::datatype::float32 &&
+        data.ndim() == 2 && data.strides() == std::vector<int64_t>{data.size(1), 1} &&
+        data.offsets() == std::vector<int64_t>{0, 0}) {
+        const auto* src = data.data_ptr<float>();
+        const auto n = data.numel();
+        float peak = std::numeric_limits<float>::lowest();
+        for (int64_t j = 0; j < n; ++j)
+            if (src[j] > peak) peak = src[j];
+        bland::ndarray result(data.shape(), data.dtype(), data.device());
+        auto* dst = result.data_ptr<float>();
+        for (int64_t j = 0; j < n; ++j) dst[j] = src[j] / peak;
+        cc.set_data(result);
+        return cc;
+    }
     auto norm_value = bland::max(data);
     auto normalized = bland::divide(data, norm_value);
     cc.set_data(normalized);

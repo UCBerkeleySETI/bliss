@@ -1,4 +1,5 @@
 
+find_package(Threads REQUIRED)
 add_library(drift_search_kernels
     # dedoppler integration
     kernels/drift_integration_bland.cpp
@@ -25,6 +26,7 @@ target_link_libraries(drift_search_kernels
     bliss_core
     PRIVATE
     fmt::fmt-header-only
+    Threads::Threads
     drift_search # this makes it circular, primarily because of bliss::component
 )
 

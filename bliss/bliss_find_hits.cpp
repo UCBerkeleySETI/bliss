@@ -1,4 +1,3 @@
-
 #include <core/scan.hpp>
 #include <core/cadence.hpp>
 #include <estimators/noise_estimate.hpp>
@@ -57,6 +56,7 @@ int main(int argc, char *argv[]) {
                 .filter_low_sk = false, .maximum_percent_low_sk = 0.1};
     std::string output_path = "";
     std::string output_format = "";
+    std::string output_dir;
     struct {
         float filter_rolloff = 0.25;
         float sk_low = 0.25;
@@ -161,6 +161,7 @@ int main(int argc, char *argv[]) {
              clipp::option("--nofilter-low-sk").set(hit_filter_options.filter_low_sk, false)) % fmt::format("Filter out hits with low spectral kurtosis (default: {})", hit_filter_options.filter_low_sk),
             (clipp::option("--max-low-sk") & clipp::value("max_low_sk").set(hit_filter_options.maximum_percent_low_sk)) % fmt::format("Maximum percent of low spectral kurtosis to keep (default: {})", hit_filter_options.maximum_percent_low_sk),
 
+            (clipp::option("--output-dir") & (clipp::value("directory").set(output_dir), clipp::opt_value("format").set(output_format))) % "Write one result per input in a new directory (dat or capnp)",
             (clipp::option("-o", "--output") & (clipp::value("output_file").set(output_path), clipp::opt_value("format").set(output_format))) % "Filename to store output"
         )
         |
@@ -174,54 +175,52 @@ int main(int argc, char *argv[]) {
         return 0;
     }    
 
-    auto pipeline_object = bliss::observation_target(pipeline_files, nchan_per_coarse);
+    // Isolate scans so that device setup is shared, while geometry, memory
+    // lifetime and drift resolution are local to each independent search.
+    auto search = [&](const std::vector<std::string>& pipeline_files, std::string output_path,
+                      std::string output_format, bliss::integrate_drifts_options dedrift_options) {
+        auto pipeline_object = bliss::observation_target(pipeline_files, nchan_per_coarse);
 
-    pipeline_object = pipeline_object.slice_observation_channels(coarse_channel, number_coarse_channels);
+        pipeline_object = pipeline_object.slice_observation_channels(coarse_channel, number_coarse_channels);
 
+        auto foff = std::fabs(1e6 * pipeline_object._scans[0].foff());
+        auto tsamp = pipeline_object._scans[0].tsamp();
+        auto ntsteps = pipeline_object._scans[0].ntsteps();
+        auto drift_resolution = foff/(tsamp*(ntsteps-1));
+        if (low_rate != std::numeric_limits<int>::min()) {
+            auto low_rate_Hz_per_sec = low_rate * drift_resolution;
+            dedrift_options.low_rate_Hz_per_sec = low_rate_Hz_per_sec;
+            fmt::print("WARN: deprecated use of -m (value given is {}) to specify min drift rate in terms of unit drift resolution bins. Use -md {} to specify min drift in units of Hz/sec instead.\n", low_rate, low_rate_Hz_per_sec);
+        }
+        if (high_rate != std::numeric_limits<int>::max()) {
+            auto high_rate_Hz_per_sec = high_rate * drift_resolution;
+            dedrift_options.high_rate_Hz_per_sec = high_rate_Hz_per_sec;
+            fmt::print("WARN: deprecated use of -M (value given is {}) to specify Max drift rate in terms of unit drift resolution bins. Use -MD {} to specify Max Drift in units of Hz/sec instead.\n", high_rate, high_rate_Hz_per_sec);
+        }
 
-    auto foff = std::fabs(1e6 * pipeline_object._scans[0].foff());
-    auto tsamp = pipeline_object._scans[0].tsamp();
-    auto ntsteps = pipeline_object._scans[0].ntsteps();
-    auto drift_resolution = foff/(tsamp*(ntsteps-1));
-    if (low_rate != std::numeric_limits<int>::min()) {
-        auto low_rate_Hz_per_sec = low_rate * drift_resolution;
-        dedrift_options.low_rate_Hz_per_sec = low_rate_Hz_per_sec;
-        fmt::print("WARN: deprecated use of -m (value given is {}) to specify min drift rate in terms of unit drift resolution bins. Use -md {} to specify min drift in units of Hz/sec instead.\n", low_rate, low_rate_Hz_per_sec);
-    }
-    if (high_rate != std::numeric_limits<int>::max()) {
-        auto high_rate_Hz_per_sec = high_rate * drift_resolution;        
-        dedrift_options.high_rate_Hz_per_sec = high_rate_Hz_per_sec;
-        fmt::print("WARN: deprecated use of -M (value given is {}) to specify Max drift rate in terms of unit drift resolution bins. Use -MD {} to specify Max Drift in units of Hz/sec instead.\n", high_rate, high_rate_Hz_per_sec);
-    }
+        pipeline_object.set_device(device);
 
+        pipeline_object = bliss::normalize(pipeline_object);
+        if (excise_dc) {
+            pipeline_object = bliss::excise_dc(pipeline_object);
+        }
+        if (!channel_taps_path.empty()) {
+            pipeline_object = bliss::equalize_passband_filter(pipeline_object, channel_taps_path, bland::ndarray::datatype::float32, validate_pfb_response);
+        } else {
+            pipeline_object = bliss::flag_filter_rolloff(pipeline_object, flag_options.filter_rolloff);
+        }
+        pipeline_object = bliss::flag_spectral_kurtosis(pipeline_object, flag_options.sk_low, flag_options.sk_high, flag_options.sk_d);
+        pipeline_object = bliss::flag_sigmaclip(pipeline_object, flag_options.sigmaclip_iters, flag_options.sigmaclip_low, flag_options.sigmaclip_high);
 
-    pipeline_object.set_device(device);
+        pipeline_object = bliss::estimate_noise_power(
+                pipeline_object,
+                bliss::noise_power_estimate_options{.estimator_method = bliss::noise_power_estimator::STDDEV,
+                                                    .masked_estimate  = true}); // estimate noise power of unflagged data
 
-    pipeline_object = bliss::normalize(pipeline_object);
-    if (excise_dc) {
-        pipeline_object = bliss::excise_dc(pipeline_object);
-    }
-    if (!channel_taps_path.empty()) {
-        pipeline_object = bliss::equalize_passband_filter(pipeline_object, channel_taps_path, bland::ndarray::datatype::float32, validate_pfb_response);
-    } else {
-        pipeline_object = bliss::flag_filter_rolloff(pipeline_object, flag_options.filter_rolloff);
-    }
-    pipeline_object = bliss::flag_spectral_kurtosis(pipeline_object, flag_options.sk_low, flag_options.sk_high, flag_options.sk_d);
-    pipeline_object = bliss::flag_sigmaclip(pipeline_object, flag_options.sigmaclip_iters, flag_options.sigmaclip_low, flag_options.sigmaclip_high);
+        auto pipeline_object_with_hits = bliss::search_hits(pipeline_object, dedrift_options, hit_search_options);
 
-    pipeline_object = bliss::estimate_noise_power(
-            pipeline_object,
-            bliss::noise_power_estimate_options{.estimator_method = bliss::noise_power_estimator::STDDEV,
-                                                .masked_estimate  = true}); // estimate noise power of unflagged data
+        pipeline_object_with_hits = bliss::filter_hits(pipeline_object_with_hits, hit_filter_options);
 
-    pipeline_object = bliss::integrate_drifts(pipeline_object, dedrift_options);
-
-    auto pipeline_object_with_hits = bliss::hit_search(pipeline_object, hit_search_options);
-
-    pipeline_object_with_hits = bliss::filter_hits(pipeline_object_with_hits, hit_filter_options);
-
-    // try {
-        // TODO: add cli args for where to send hits (stdout, file.dat, capn proto serialize,...)
         for (int scan_index=0; scan_index < pipeline_object_with_hits._scans.size(); ++scan_index) {
             auto &sc = pipeline_object_with_hits._scans[scan_index];
 
@@ -240,13 +239,13 @@ int main(int argc, char *argv[]) {
                 }
             } else {
                 // Fix for "double-loop" bug: Pre-calculate the exact physical max drift rate based on scan geometry
-                // (mirroring logic in integrate_drifts.cpp). Passing this explicit value prevents the writer 
+                // (mirroring logic in integrate_drifts.cpp). Passing this explicit value prevents the writer
                 // from triggering a redundant and expensive re-computation of the pipeline.
                 // Includes 6-decimal rounding to maintain binary compatibility with legacy file headers.
-                
+
                 double tsamp = sc.tsamp();
                 int time_steps = sc.ntsteps();
-                double foff_Hz = std::abs(sc.foff()) * 1e6; 
+                double foff_Hz = std::abs(sc.foff()) * 1e6;
 
                 double unit_drift_resolution = foff_Hz / ((time_steps - 1) * tsamp);
 
@@ -254,19 +253,35 @@ int main(int argc, char *argv[]) {
                 double rounded_high = std::round(dedrift_options.high_rate_Hz_per_sec / unit_drift_resolution) * unit_drift_resolution;
 
                 double search_step = unit_drift_resolution * dedrift_options.resolution;
-                
+
                 long number_drifts = std::lround(std::abs(rounded_high - rounded_low) / std::abs(search_step));
                 double precise_max_drift = rounded_low + (number_drifts - 1) * std::abs(search_step);
-                
+
                 double final_max_drift = std::round(precise_max_drift * 1e7) / 1e7;
 
                 bliss::write_scan_hits_to_file(sc, output_path, output_format, final_max_drift);
-                  }
             }
-    // } catch (std::exception &e) {
-    //     fmt::print("ERROR: got a fatal exception ({}) while running pipeline. This is likely due to running out of "
-    //                "memory. Ending processing.\n",
-    //                e.what());
-    // }
+        }
+    };
 
+    if (output_dir.empty()) {
+        search(pipeline_files, output_path, output_format, dedrift_options);
+        return 0;
+    }
+    if (output_format.empty()) output_format = "capnp";
+    if (!output_path.empty() || (output_format != "dat" && output_format != "capnp")) {
+        std::cerr << "Use --output-dir with dat or capnp and without --output.\n";
+        return 1;
+    }
+    std::error_code error;
+    if (!fs::create_directory(output_dir, error)) {
+        std::cerr << "Output directory must be new and writable: " << output_dir << '\n';
+        return 1;
+    }
+    for (size_t i = 0; i < pipeline_files.size(); ++i) {
+        const auto name = std::to_string(i) + "-" + fs::path(pipeline_files[i]).filename().string()
+                          + "." + output_format;
+        search({pipeline_files[i]}, (fs::path(output_dir) / name).string(), output_format, dedrift_options);
+    }
+    return 0;
 }

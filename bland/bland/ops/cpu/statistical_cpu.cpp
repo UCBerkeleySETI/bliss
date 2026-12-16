@@ -652,6 +652,32 @@ std::pair<ndarray, ndarray> bland::cpu::masked_mean_stddev(const ndarray &a, con
             throw std::runtime_error("mask_mean: dims of a shape does not match dims of mask shape");
         }
 
+        // Full contiguous spectra are already in reduction order. Match the
+        // double accumulator and masking of the generic scalar traversal.
+        if (a.dtype() == ndarray::datatype::float32 && mask.dtype() == ndarray::datatype::uint8 &&
+            reduced_axes == std::vector<int64_t>{0, 1} && a.ndim() == 2 &&
+            a_strides == std::vector<int64_t>{a_shape[1], 1} && mask_strides == a_strides &&
+            a_offset == std::vector<int64_t>{0, 0} && mask_offset == a_offset &&
+            out_mean.numel() == 1 && out_stddev.numel() == 1 &&
+            std::all_of(out_mean_offset.begin(), out_mean_offset.end(), [](int64_t x){return x == 0;}) &&
+            std::all_of(out_stddev_offset.begin(), out_stddev_offset.end(), [](int64_t x){return x == 0;})) {
+            double sum = 0, square = 0;
+            int64_t count = 0;
+            const int64_t n = a.numel();
+            for (int64_t j = 0; j < n; ++j) {
+                if (mask_data[j] != 0) continue;
+                const double x = a_data[j];
+                sum += x;
+                square += x * x;
+                ++count;
+            }
+            if (!count) throw std::runtime_error("masked_stddev: there are no non-masked elements to take the mean of");
+            const double mean = sum / count;
+            out_mean_data[0] = mean;
+            out_stddev_data[0] = std::sqrt(square / count - mean * mean);
+            return {out_mean, out_stddev};
+        }
+
         // Number of elements that get reduced to a single output element
         int64_t reduced_elements = 1;
         for (auto &d : reduced_axes) {

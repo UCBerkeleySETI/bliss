@@ -7,6 +7,9 @@
 
 namespace bliss {
 
+std::vector<frequency_drift_plane::drift_rate>
+compute_drifts(int time_steps, double foff, double tsamp, integrate_drifts_options options);
+
 
 /**
  * Methods to select bins along a linear track in time-frequency spectrum estimate.

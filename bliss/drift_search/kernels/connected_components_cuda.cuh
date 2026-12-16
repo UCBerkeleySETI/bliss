@@ -20,4 +20,10 @@ find_components_above_threshold_cuda(bland::ndarray                     doppler_
                                       float                            snr_threshold,
                                       int                              neighbor_l1_dist);
 
+// Hit-only path. Use the original sample masks at the final peak coordinates.
+std::vector<protohit>
+search_components_cuda(bland::ndarray samples, bland::ndarray mask,
+                       const std::vector<frequency_drift_plane::drift_rate>& rates,
+                       float noise_floor, float noise_power, hit_search_options options);
+
 } // namespace bliss

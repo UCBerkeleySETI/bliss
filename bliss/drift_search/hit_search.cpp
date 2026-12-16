@@ -9,24 +9,24 @@
 #include <fmt/core.h>
 #include <fmt/format.h>
 #include <cstdint>
+#include <drift_search/integrate_drifts.hpp>
+#include "kernels/connected_components_cpu.hpp"
+#if BLISS_CUDA
+#include "kernels/connected_components_cuda.cuh"
+#endif
 
 using namespace bliss;
 
 
 
-std::list<hit> bliss::hit_search(coarse_channel dedrifted_scan, hit_search_options options) {
-
-    auto noise_estimate  = dedrifted_scan.noise_estimate();
-    auto dedrifted_plane = dedrifted_scan.integrated_drift_plane();
-
-    auto protohits = protohit_search(dedrifted_plane, noise_estimate, options);
-
-    auto integration_length = dedrifted_plane.integration_steps();
-    auto drift_rate_info    = dedrifted_plane.drift_rate_info();
-
+static std::list<hit> make_hits(coarse_channel& dedrifted_scan, const std::vector<protohit>& protohits,
+                                int64_t integration_length,
+                                const std::vector<frequency_drift_plane::drift_rate>& drift_rate_info,
+                                float noise_floor) {
     std::list<hit> hits;
     for (const auto &c : protohits) {
         hit this_hit;
+        this_hit.time_span_steps  = integration_length;
         this_hit.rate_index       = c.index_max.drift_index;
         this_hit.rfi_counts       = c.rfi_counts;
         this_hit.start_freq_index = c.index_max.frequency_channel;
@@ -37,7 +37,7 @@ std::list<hit> bliss::hit_search(coarse_channel dedrifted_scan, hit_search_optio
 
         this_hit.drift_rate_Hz_per_sec = drift_rate_info[this_hit.rate_index].drift_rate_Hz_per_sec;
 
-        auto signal_power = (c.max_integration - noise_estimate.noise_floor());
+        auto signal_power = (c.max_integration - noise_floor);
 
         // This is the unsmeared SNR
         this_hit.power = signal_power;
@@ -59,6 +59,52 @@ std::list<hit> bliss::hit_search(coarse_channel dedrifted_scan, hit_search_optio
     }
 
     return hits;
+}
+
+std::list<hit> bliss::hit_search(coarse_channel dedrifted_scan, hit_search_options options) {
+
+    auto noise_estimate  = dedrifted_scan.noise_estimate();
+    auto dedrifted_plane = dedrifted_scan.integrated_drift_plane();
+
+    auto protohits = protohit_search(dedrifted_plane, noise_estimate, options);
+
+    auto integration_length = dedrifted_plane.integration_steps();
+    auto drift_rate_info    = dedrifted_plane.drift_rate_info();
+
+    return make_hits(dedrifted_scan, protohits, integration_length, drift_rate_info, noise_estimate.noise_floor());
+}
+
+observation_target bliss::search_hits(observation_target target, integrate_drifts_options integration,
+                                       hit_search_options search) {
+    for (auto& sc : target._scans) {
+        sc.add_coarse_channel_transform([integration, search](coarse_channel cc) {
+            auto find = cc.device().device_type == kDLCPU ? &search_components_cpu : nullptr;
+#if BLISS_CUDA
+            if (cc.device().device_type == kDLCUDA) find = &search_components_cuda;
+#endif
+            if (find && search.method == hit_search_methods::CONNECTED_COMPONENTS) {
+                auto samples = cc.data();
+                auto mask = cc.mask();
+                const auto packed = [&](const bland::ndarray& a) {
+                    return a.shape().size() == 2 && a.strides() == std::vector<int64_t>{a.size(1), 1} &&
+                           a.offsets() == std::vector<int64_t>{0, 0};
+                };
+                if (samples.dtype() == bland::ndarray::datatype::float32 && mask.dtype() == bland::ndarray::datatype::uint8 &&
+                    samples.shape() == mask.shape() && packed(samples) && packed(mask) && samples.size(0) == cc.ntsteps()) {
+                    auto rates = compute_drifts(cc.ntsteps(), cc.foff(), cc.tsamp(), integration);
+                    auto noise = cc.noise_estimate();
+                    const float floor = noise.noise_floor();
+                    auto peaks = find(samples, mask, rates, floor, noise.noise_power(), search);
+                    cc.set_hits(make_hits(cc, peaks, cc.ntsteps(), rates, floor));
+                    return cc;
+                }
+            }
+            cc = integrate_drifts(cc, integration);
+            cc.set_hits(hit_search(cc, search));
+            return cc;
+        });
+    }
+    return target;
 }
 
 scan bliss::hit_search(scan dedrifted_scan, hit_search_options options) {

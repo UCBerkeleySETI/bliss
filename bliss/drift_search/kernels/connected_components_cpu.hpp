@@ -27,4 +27,9 @@ find_components_above_threshold_cpu(bland::ndarray                     doppler_s
                                       float                            snr_threshold,
                                       int                              neighbor_l1_dist);
 
+std::vector<protohit>
+search_components_cpu(bland::ndarray samples, bland::ndarray mask,
+                      const std::vector<frequency_drift_plane::drift_rate>& rates,
+                      float noise_floor, float noise_power, hit_search_options options);
+
 } // namespace bliss

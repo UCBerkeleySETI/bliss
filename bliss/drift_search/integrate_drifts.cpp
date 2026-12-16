@@ -13,7 +13,7 @@
 
 using namespace bliss;
 
-std::vector<frequency_drift_plane::drift_rate> compute_drifts(int time_steps, double foff, double tsamp, integrate_drifts_options options) {
+std::vector<frequency_drift_plane::drift_rate> bliss::compute_drifts(int time_steps, double foff, double tsamp, integrate_drifts_options options) {
     auto maximum_drift_time_span = time_steps - 1;
 
     // Convert the drift options to specific drift info

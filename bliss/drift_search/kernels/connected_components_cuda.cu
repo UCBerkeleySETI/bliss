@@ -1,5 +1,9 @@
 #include "connected_components_cuda.cuh"
 
+#include <algorithm>
+#include <memory>
+#include <cmath>
+#include <climits>
 #include <thrust/device_vector.h>
 #include <thrust/host_vector.h>
 
@@ -8,6 +12,9 @@
 #include <fmt/ranges.h>
 
 using namespace bliss;
+
+// Reserve labels 0..7 for non-peak states throughout the device pipeline.
+constexpr int first_peak = 8;
 
 
 __global__ void initialize_components_kernel(float* doppler_spectrum_data,
@@ -19,7 +26,7 @@ __global__ void initialize_components_kernel(float* doppler_spectrum_data,
     int neighbor_l1_dist,
     device_protohit* protohits,
     int* number_protohits,
-    int n_max_protohits) {
+    int n_max_protohits, int peak_capacity, int* active, int active_capacity) {
 
     // Strategy:
     // 1) grid-strided loop to visit each pixel. For each pixel:
@@ -48,40 +55,39 @@ __global__ void initialize_components_kernel(float* doppler_spectrum_data,
         auto neighborhood_max_snr = candidate_snr;
         auto neighborhood_max_index = candidate_linear_index;
         if (candidate_snr > snr_threshold/2) {
-            // Look at the entire neighborhood
+            // The original traversal discards a candidate as soon as any
+            // neighbor falls out of band. Its innermost loop is half-open,
+            // so the drift bounds are asymmetric. At +/-radius in frequency
+            // there are no drift offsets to check.
+            if (candidate_frequency_channel < neighbor_l1_dist - 1 ||
+                candidate_frequency_channel > number_channels - neighbor_l1_dist ||
+                candidate_drift_index < neighbor_l1_dist ||
+                candidate_drift_index > number_drifts - neighbor_l1_dist) continue;
+
+            // Keep a compact work list, falling back to the full plane if it fills.
+            const int slot = atomicAdd(number_protohits + 1, 1);
+            if (slot < active_capacity) active[slot] = n;
             bool is_neighborhood_max = true;
-            for (int freq_neighbor_offset=-neighbor_l1_dist; freq_neighbor_offset < neighbor_l1_dist; ++freq_neighbor_offset) {
-                for (int drift_neighbor_offset=-neighbor_l1_dist + abs(freq_neighbor_offset); drift_neighbor_offset < neighbor_l1_dist-abs(freq_neighbor_offset); ++drift_neighbor_offset) {
-                    auto neighbor_coord = freq_drift_coord{.drift_index=candidate_drift_index, .frequency_channel=candidate_frequency_channel};
-
-                    neighbor_coord.drift_index += drift_neighbor_offset;
-                    neighbor_coord.frequency_channel += freq_neighbor_offset;
-
-                    // Validate the bounds are within tolerance
-                    if (neighbor_coord.drift_index >= 0 && neighbor_coord.drift_index < number_drifts &&
-                            neighbor_coord.frequency_channel >= 0 && neighbor_coord.frequency_channel < number_channels) {
-
-                        auto linear_neighbor_index = neighbor_coord.drift_index * number_channels + neighbor_coord.frequency_channel;
-                        auto neighbor_val = doppler_spectrum_data[linear_neighbor_index];
-                        auto neighbor_noise = noise_per_drift[neighbor_coord.drift_index].integration_adjusted_noise;
-                        auto neighbor_snr = (neighbor_val - noise_floor) / neighbor_noise;
-                        if (neighbor_snr > neighborhood_max_snr) {
-                            is_neighborhood_max = false;
-                            neighborhood_max_snr = neighbor_snr;
-                            neighborhood_max_index = linear_neighbor_index;
-                        }
-                    } else {
-                        // The neighborhood is out of bounds, so we won't let this be a neighborhood max
+            for (int df = 1 - neighbor_l1_dist; df < neighbor_l1_dist; ++df) {
+                const int radius = neighbor_l1_dist - abs(df);
+                for (int dd = -radius; dd < radius; ++dd) {
+                    const int row = candidate_drift_index + dd;
+                    const int index = row * number_channels + candidate_frequency_channel + df;
+                    const auto neighbor_snr = (doppler_spectrum_data[index] - noise_floor) /
+                                              noise_per_drift[row].integration_adjusted_noise;
+                    if (neighbor_snr > neighborhood_max_snr) {
                         is_neighborhood_max = false;
-                        goto done; // Multi-break required
+                        neighborhood_max_snr = neighbor_snr;
+                        neighborhood_max_index = index;
                     }
                 }
             }
             if (is_neighborhood_max) {
                 if (candidate_snr > snr_threshold) {
                     // Get a unique label id and fill in details
-                    // TODO: sanity check that number_protohits is actually below the max number of protohits we allocated space for
+
                     auto protohit_index = atomicAdd(number_protohits, 1);
+                    if (protohit_index >= peak_capacity) continue;
                     protohits[protohit_index].index_max = {.drift_index=candidate_drift_index, .frequency_channel=candidate_frequency_channel};
                     protohits[protohit_index].snr = candidate_snr;
                     protohits[protohit_index].max_integration = candidate_val;
@@ -97,7 +103,6 @@ __global__ void initialize_components_kernel(float* doppler_spectrum_data,
                 // Assign to a unique label id that doesn't get metadata, but is based on neighborhood max value
                 g_labels[candidate_linear_index] = n_max_protohits + neighborhood_max_index;
             }
-            done: ; // empty statement to avoid a warning
         }
 
     }
@@ -122,13 +127,12 @@ __global__ void resolve_labels(uint32_t *g_labels,
     int neighbor_l1_dist,
     device_protohit* protohits,
     int* number_protohits,
-    int first_nonroot_label) {
+    int first_nonroot_label, const int* active, int work_items) {
 
     auto work_id = blockDim.x * blockIdx.x + threadIdx.x;
     auto increment_size = blockDim.x * gridDim.x;
-    auto numel = number_drifts * number_channels;
-
-    for (int n = work_id; n < numel; n += increment_size) {
+    for (int i = work_id; i < work_items; i += increment_size) {
+        const int n = active ? active[i] : i;
 
         // For each pixel, hill climb to find the root node (which is a legitimate local_maxima)
         auto candidate_frequency_channel = n % number_channels;
@@ -157,16 +161,15 @@ __global__ void merge_labels(
     int32_t number_drifts, int32_t number_channels,
     int neighbor_l1_dist,
     device_protohit* protohits,
-    int* number_protohits) {
+    int* number_protohits, const int* active, int work_items) {
     // Every node points to a valid protohit, now make every node that is not a component max point
     // towards component max
 
     // Grid-stride loop to invalidate our neighbor in favor of a component in our neighborhood with higher SNR
     auto work_id = blockDim.x * blockIdx.x + threadIdx.x;
     auto increment_size = blockDim.x * gridDim.x;
-    auto numel = number_drifts * number_channels;
-
-    for (int n = work_id; n < numel; n += increment_size) {
+    for (int i = work_id; i < work_items; i += increment_size) {
+        const int n = active ? active[i] : i;
         auto candidate_frequency_channel = n % number_channels;
         auto candidate_drift_index = n / number_channels;
 
@@ -263,10 +266,46 @@ __global__ void merge_labels(
     }
 }
 
+using track_rate = frequency_drift_plane::drift_rate;
+
+// Only the winning peaks need mask counts in the hit-only pipeline. This
+// descriptor refers either to full count planes or to the original mask.
+struct peak_flags {
+    const uint32_t *low, *high, *clip;
+    const uint8_t *mask;
+    const track_rate *rates;
+    int steps;
+
+    __device__ void read(device_protohit& peak, int row, int channel, int channels) const {
+        if (!mask) {
+            const int64_t index = int64_t(row) * channels + channel;
+            peak.low_sk_count = low[index];
+            peak.high_sk_count = high[index];
+            peak.sigma_clip_count = clip[index];
+            return;
+        }
+        const auto slope = rates[row].drift_rate_slope;
+        const int step = slope >= 0 ? 1 : -1;
+        uint32_t lo = 0, hi = 0, clipped = 0;
+        for (int t = 0; t < steps; ++t) {
+            const int64_t start = channel + lroundf(slope * t);
+            if (start < 0 || start >= channels) break;
+            const int n = min(rates[row].desmeared_bins, int(step > 0 ? channels - start : start + 1));
+            for (int j = 0; j < n; ++j) {
+                auto bits = mask[int64_t(t) * channels + start + j * step];
+                lo += (bits & flag_values::low_spectral_kurtosis) != 0;
+                hi += (bits & flag_values::high_spectral_kurtosis) != 0;
+                clipped += (bits & flag_values::sigma_clip) != 0;
+            }
+        }
+        peak.low_sk_count = lo;
+        peak.high_sk_count = hi;
+        peak.sigma_clip_count = clipped;
+    }
+};
+
 __global__ void collect_protohit_md_kernel(
-    uint32_t* rfi_low_sk,
-    uint32_t* rfi_high_sk,
-    uint32_t* rfi_sigmaclip,
+    peak_flags flags,
     uint32_t *g_labels,
     int32_t number_drifts, int32_t number_channels,
     device_protohit* protohits,
@@ -275,7 +314,7 @@ __global__ void collect_protohit_md_kernel(
     auto work_id = blockDim.x * blockIdx.x + threadIdx.x;
     auto increment_size = blockDim.x * gridDim.x;
 
-    for (int protohit_index = work_id; protohit_index < *number_protohits; protohit_index += increment_size) {
+    for (int protohit_index = first_peak + work_id; protohit_index < *number_protohits; protohit_index += increment_size) {
         auto this_protohit = protohits[protohit_index];
         if (this_protohit.invalidated_by == 0) {
             auto index_max = this_protohit.index_max;
@@ -286,24 +325,21 @@ __global__ void collect_protohit_md_kernel(
 
             int lower_freq_edge_index = frequency_channel;
             bool still_above_snr_2 = true;
-            do {
+            while (still_above_snr_2 && lower_freq_edge_index > 0) {
                 lower_freq_edge_index -= 1;
                 auto linear_index = drift_index * number_channels + lower_freq_edge_index;
                 still_above_snr_2 = g_labels[linear_index] > 1;
-            } while(still_above_snr_2 && lower_freq_edge_index > 0);
+            }
 
             int upper_freq_edge_index = frequency_channel;
             still_above_snr_2 = true;
-            do {
+            while (still_above_snr_2 && upper_freq_edge_index < number_channels - 1) {
                 upper_freq_edge_index += 1;
                 auto linear_index = drift_index * number_channels + upper_freq_edge_index;
                 still_above_snr_2 = g_labels[linear_index] > 1;
-            } while(still_above_snr_2 && upper_freq_edge_index < number_channels-1);
+            }
 
-            int linear_index = drift_index * number_channels + frequency_channel;
-            this_protohit.low_sk_count = rfi_low_sk[linear_index];
-            this_protohit.high_sk_count = rfi_high_sk[linear_index];
-            this_protohit.sigma_clip_count = rfi_sigmaclip[linear_index];
+            flags.read(this_protohit, drift_index, frequency_channel, number_channels);
             this_protohit.binwidth = upper_freq_edge_index - lower_freq_edge_index;
             this_protohit.index_center = {.drift_index=drift_index, .frequency_channel=(lower_freq_edge_index + upper_freq_edge_index)/2};
 
@@ -334,83 +370,64 @@ thrust::device_vector<T> safe_device_vector(It begin_alloc, It end_alloc) {
     }
 }
 
-std::vector<protohit>
-bliss::find_components_above_threshold_cuda(bland::ndarray                   doppler_spectrum,
-                                            integrated_flags                 dedrifted_rfi,
-                                            float                            noise_floor,
-                                            std::vector<protohit_drift_info> noise_per_drift,
-                                            float                            snr_threshold,
-                                            int                              neighbor_l1_dist) {
-
+static std::vector<protohit> components(bland::ndarray doppler_spectrum, peak_flags flags,
+                                        float noise_floor, const std::vector<protohit_drift_info>& noise_per_drift,
+                                        float snr_threshold, int neighbor_l1_dist) {
     auto doppler_spectrum_data    = doppler_spectrum.data_ptr<float>();
-    auto doppler_spectrum_strides = doppler_spectrum.strides();
     auto doppler_spectrum_shape  = doppler_spectrum.shape();
 
     int32_t number_drifts = doppler_spectrum_shape[0];
     int32_t number_channels = doppler_spectrum_shape[1];
 
     auto numel = doppler_spectrum.numel();
+    if (numel == 0) return {};
+    if (numel > INT_MAX - 4096 * 64 || neighbor_l1_dist < 1 || neighbor_l1_dist > 46340)
+        throw std::invalid_argument("Unsupported component grid size or neighbor distance");
 
     auto dev_noise_per_drift = safe_device_vector<protohit_drift_info>(noise_per_drift.begin(), noise_per_drift.end());
-    // We can only possibly have one max for every neighborhood, so that's a reasonably efficient max neighborhood
-    int number_protohits = numel / (neighbor_l1_dist*neighbor_l1_dist);
-    auto dev_protohits = safe_device_vector<device_protohit>(number_protohits);
-
-    // All malloc's in one place to make it easier to track down free's later on
-    int* m_num_maxima;
-    auto malloc_ret = cudaMallocManaged(&m_num_maxima, sizeof(int));
-    *m_num_maxima = 8;
-    if (malloc_ret != cudaSuccess) {
-        // Clean up our existing allocation
-        fmt::print("ERROR: allocating space for m_num_maxima: cudaMalloc({}) got error {} ({})\n", sizeof(uint32_t) * number_drifts * number_channels, (int)malloc_ret, cudaGetErrorString(malloc_ret));
-        throw std::runtime_error("find_components_above_threshold_cuda did not have enough vRAM to continue");
-    }
-
-    int first_noncore_label = number_protohits;
-
+    // Label IDs must be independent of the size of the speculative buffer.
+    const int first_noncore_label = std::max(first_peak + 1, int(numel / (neighbor_l1_dist * neighbor_l1_dist)));
+    auto dev_protohits = safe_device_vector<device_protohit>(std::min(first_noncore_label, 4096));
+    const int active_capacity = std::min<int64_t>(numel, 262144);
+    auto indices = safe_device_vector<int>(active_capacity);
+    auto counters = safe_device_vector<int>(2);
+    auto m_num_maxima = thrust::raw_pointer_cast(counters.data());
+    auto active = thrust::raw_pointer_cast(indices.data());
+    auto checked = [](cudaError_t status) {
+        if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+    };
     uint32_t* g_labels;
-    malloc_ret = cudaMalloc((void**)&g_labels, sizeof(uint32_t) * number_drifts * number_channels);
-    if (malloc_ret != cudaSuccess) {
-        // Clean up our existing allocation
-        cudaFree(m_num_maxima);
-        fmt::print("ERROR: allocating space for labels: cudaMalloc({}) got error {} ({})\n", sizeof(uint32_t) * number_drifts * number_channels, (int)malloc_ret, cudaGetErrorString(malloc_ret));
-        throw std::runtime_error("find_components_above_threshold_cuda did not have enough vRAM to continue");
-    }
-    malloc_ret = cudaMemset(g_labels, 0, sizeof(uint32_t) * number_drifts * number_channels);
-    if (malloc_ret != cudaSuccess) {
-        fmt::print("initializing labels: cudaMemset got error {} ({})\n", (int)malloc_ret, cudaGetErrorString(malloc_ret));
-    }
+    const size_t label_bytes = sizeof(uint32_t) * numel;
+    checked(cudaMalloc(&g_labels, label_bytes));
+    std::unique_ptr<uint32_t, decltype(&cudaFree)> labels(g_labels, cudaFree);
 
-    // Step 1: Initialize labels
-    // Each pixel looks within its neighborhood to determine if it is the neighborhood maxima AND above SNR threshold. If so, it gets a unique
-    // component (pre-protohit) label id and fills in appropriate metadata
-    // If a pixel is not a local maxima  but is above the threshold the label id 2 is given
-    // Proposal: if a pixel is above the threshold but not a local maxima, assign a psuedo-label that can be correctly
-    // merged. It would be easiest if this is actually allocated a device_protohit to fill in a correct "invalidated_by" field
-    //
-    // We have ~60 B / dev_protohit and we should be able to have a maximum of channels * time / sizeof(neighborhood) local maxima but the
-    // practical limit is likely much lower than that. In order to make space for these other dumb protohits
     int number_blocks = 4096;
     int block_size = 64;
-    initialize_components_kernel<<<number_blocks, block_size>>>(
-        doppler_spectrum_data,
-        g_labels,
-        thrust::raw_pointer_cast(dev_noise_per_drift.data()),
-        number_drifts, number_channels,
-        noise_floor, snr_threshold,
-        neighbor_l1_dist,
-        thrust::raw_pointer_cast(dev_protohits.data()),
-        m_num_maxima,
-        first_noncore_label
-    );
-    // auto launch_ret = cudaDeviceSynchronize();
-    // auto kernel_ret = cudaGetLastError();
-    // if (launch_ret != cudaSuccess) {
-    //     fmt::print("initialize_components_kernel: cuda launch got error {} ({})\n", (int)launch_ret, cudaGetErrorString(launch_ret));
-    // }
-    // if (kernel_ret != cudaSuccess) {
-    //     fmt::print("initialize_components_kernel: cuda kernel got error {} ({})\n", (int)kernel_ret, cudaGetErrorString(kernel_ret));
-    // }
+    int counts[2];
+    for (;;) {
+        counts[0] = first_peak;
+        counts[1] = 0;
+        checked(cudaMemcpy(m_num_maxima, counts, sizeof(counts), cudaMemcpyHostToDevice));
+        checked(cudaMemset(g_labels, 0, label_bytes));
+        initialize_components_kernel<<<number_blocks, block_size>>>(
+            doppler_spectrum_data, g_labels,
+            thrust::raw_pointer_cast(dev_noise_per_drift.data()),
+            number_drifts, number_channels, noise_floor, snr_threshold,
+            neighbor_l1_dist, thrust::raw_pointer_cast(dev_protohits.data()),
+            m_num_maxima, first_noncore_label, int(dev_protohits.size()), active, active_capacity);
+        checked(cudaGetLastError());
+        checked(cudaMemcpy(counts, m_num_maxima, sizeof(counts), cudaMemcpyDeviceToHost));
+        if (counts[0] <= int(dev_protohits.size())) break;
+        if (counts[0] > first_noncore_label)
+            throw std::runtime_error("Peak count exceeds available label IDs");
+        // The first pass counted all peaks even if they did not fit. Retry
+        // with sufficient space before any labels are resolved or exported.
+        dev_protohits.resize(counts[0]);
+    }
+    if (counts[0] == first_peak) return {};
+    if (counts[1] > active_capacity) active = nullptr;
+    const int work_items = active ? counts[1] : int(numel);
+    number_blocks = std::min(number_blocks, (work_items - 1) / block_size + 1);
 
     // Step 2: Resolve
     // Each pixel with a protohit id looks at its neighborhood to see if a better protohit (higher SNR) is neighboring it, which invalidates
@@ -423,16 +440,9 @@ bliss::find_components_above_threshold_cuda(bland::ndarray                   dop
         neighbor_l1_dist,
         thrust::raw_pointer_cast(dev_protohits.data()),
         m_num_maxima,
-        first_noncore_label
+        first_noncore_label, active, work_items
     );
-    // launch_ret = cudaDeviceSynchronize();
-    // kernel_ret = cudaGetLastError();
-    // if (launch_ret != cudaSuccess) {
-    //     fmt::print("resolve_labels: cuda launch got error {} ({})\n", (int)launch_ret, cudaGetErrorString(launch_ret));
-    // }
-    // if (kernel_ret != cudaSuccess) {
-    //     fmt::print("resolve_labels: cuda kernel got error {} ({})\n", (int)kernel_ret, cudaGetErrorString(kernel_ret));
-    // }
+    checked(cudaGetLastError());
 
     // Step 3: Analysis
     // For each pixel, follow the chain of "invalidated by" kernels to update all labels
@@ -441,36 +451,25 @@ bliss::find_components_above_threshold_cuda(bland::ndarray                   dop
         number_drifts, number_channels,
         neighbor_l1_dist,
         thrust::raw_pointer_cast(dev_protohits.data()),
-        m_num_maxima
+        m_num_maxima, active, work_items
     );
-    // launch_ret = cudaDeviceSynchronize();
-    // kernel_ret = cudaGetLastError();
-    // if (launch_ret != cudaSuccess) {
-    //     fmt::print("merge_labels: cuda launch got error {} ({})\n", (int)launch_ret, cudaGetErrorString(launch_ret));
-    // }
-    // if (kernel_ret != cudaSuccess) {
-    //     fmt::print("merge_labels: cuda kernel got error {} ({})\n", (int)kernel_ret, cudaGetErrorString(kernel_ret));
-    // }
+    checked(cudaGetLastError());
 
-    dev_protohits.erase(dev_protohits.begin(), dev_protohits.begin() + 8);
-    *m_num_maxima -= 8;
-    dev_protohits.resize(*m_num_maxima);
-
+    // Leave the reserved prefix in place. Erasing it moves the whole
+    // worst-case allocation even when only a few candidates survived.
     collect_protohit_md_kernel<<<1, 512>>>(
-        dedrifted_rfi.low_spectral_kurtosis.data_ptr<uint32_t>(),
-        dedrifted_rfi.high_spectral_kurtosis.data_ptr<uint32_t>(),
-        dedrifted_rfi.sigma_clip.data_ptr<uint32_t>(),
+        flags,
         g_labels,
         number_drifts, number_channels,
         thrust::raw_pointer_cast(dev_protohits.data()),
         m_num_maxima
     );
-    cudaDeviceSynchronize();
+    checked(cudaGetLastError());
+    checked(cudaDeviceSynchronize());
 
-    thrust::host_vector<device_protohit> host_protohits(dev_protohits.begin(), dev_protohits.end());
+    thrust::host_vector<device_protohit> host_protohits(dev_protohits.begin() + first_peak,
+                                                      dev_protohits.begin() + counts[0]);
 
-    cudaFree(m_num_maxima);
-    cudaFree(g_labels);
 
     std::vector<protohit> export_protohits;
     export_protohits.reserve(host_protohits.size());
@@ -495,4 +494,102 @@ bliss::find_components_above_threshold_cuda(bland::ndarray                   dop
     }
 
     return export_protohits;
+}
+
+std::vector<protohit>
+bliss::find_components_above_threshold_cuda(bland::ndarray                   doppler_spectrum,
+                                            integrated_flags                 dedrifted_rfi,
+                                            float                            noise_floor,
+                                            std::vector<protohit_drift_info> noise_per_drift,
+                                            float                            snr_threshold,
+                                            int                              neighbor_l1_dist) {
+
+    peak_flags flags{dedrifted_rfi.low_spectral_kurtosis.data_ptr<uint32_t>(),
+                     dedrifted_rfi.high_spectral_kurtosis.data_ptr<uint32_t>(),
+                     dedrifted_rfi.sigma_clip.data_ptr<uint32_t>(), nullptr, nullptr, 0};
+    return components(doppler_spectrum, flags, noise_floor, noise_per_drift, snr_threshold, neighbor_l1_dist);
+}
+
+// Compute each power in exactly the original temporal and desmearing
+// order. Adjacent tracks shift a shared window by one sample per bin.
+constexpr int power_tracks = 12;
+__global__ void integrate_power(float* output, const float* samples, int steps,
+                                int channels, const track_rate* rates) {
+    const int d = blockIdx.x;
+    const auto slope = rates[d].drift_rate_slope;
+    const int width = rates[d].desmeared_bins;
+    const int step = slope >= 0 ? 1 : -1;
+    const int64_t reach = llabs(lroundf(slope * (steps - 1))) + width - 1;
+    const int group = width <= 2 ? 1 : power_tracks;
+    for (int64_t f = int64_t(group) * (blockIdx.y * blockDim.x + threadIdx.x);
+         f < channels; f += int64_t(group) * gridDim.y * blockDim.x) {
+        if (group == power_tracks && f + group <= channels &&
+            (step > 0 ? f + group + reach <= channels : f >= reach)) {
+            const int origin = f + (step < 0 ? power_tracks - 1 : 0);
+            float sum[power_tracks] = {};
+            for (int t = 0; t < steps; ++t) {
+                const int64_t offset = int64_t(t) * channels + origin + lroundf(slope * t);
+                float values[power_tracks];
+                #pragma unroll
+                for (int k = 0; k < power_tracks - 1; ++k)
+                    values[k] = samples[offset + k * step];
+                #pragma unroll 4
+                for (int j = 0; j < width; ++j) {
+                    values[power_tracks - 1] = samples[offset + (j + power_tracks - 1) * step];
+                    #pragma unroll
+                    for (int k = 0; k < power_tracks; ++k) sum[k] += values[k];
+                    #pragma unroll
+                    for (int k = 0; k < power_tracks - 1; ++k) values[k] = values[k + 1];
+                }
+            }
+            #pragma unroll
+            for (int k = 0; k < power_tracks; ++k)
+                output[int64_t(d) * channels + origin + k * step] = sum[k] / (width * steps);
+        } else {
+            for (int64_t c = f; c < min(f + group, int64_t(channels)); ++c) {
+                float sum = 0;
+                int count = 0;
+                for (int t = 0; t < steps; ++t) {
+                    const int64_t start = c + lroundf(slope * t);
+                    if (start < 0 || start >= channels) break;
+                    const int n = min(width, int(step > 0 ? channels - start : start + 1));
+                    count += n;
+                    for (int j = 0; j < n; ++j)
+                        sum += samples[int64_t(t) * channels + start + j * step];
+                }
+                output[int64_t(d) * channels + c] = count ? sum / count : 0;
+            }
+        }
+    }
+}
+
+std::vector<protohit>
+bliss::search_components_cuda(bland::ndarray samples, bland::ndarray mask,
+                              const std::vector<track_rate>& rates, float noise_floor,
+                              float noise_power, hit_search_options options) {
+    const int64_t steps = samples.size(0);
+    const int64_t channels = samples.size(1);
+    const int64_t drifts = rates.size();
+    if (!channels || !drifts) return {};
+    if (steps < 1 || steps > INT_MAX || drifts > (INT_MAX - 4096 * 64) / channels ||
+        samples.dtype() != bland::ndarray::datatype::float32 ||
+        mask.dtype() != bland::ndarray::datatype::uint8 || samples.shape() != mask.shape())
+        throw std::invalid_argument("Unsupported CUDA search dimensions or data types");
+
+    std::vector<protohit_drift_info> noise;
+    noise.reserve(drifts);
+    for (const auto& rate : rates) {
+        float level = noise_power / std::sqrt(steps * rate.desmeared_bins);
+        noise.push_back({level});
+    }
+    auto tracks = safe_device_vector<track_rate>(rates.begin(), rates.end());
+    const auto ptr = thrust::raw_pointer_cast(tracks.data());
+    bland::ndarray powers({drifts, channels}, samples.dtype(), samples.device());
+    const int tile = 256 * power_tracks;
+    dim3 grid(drifts, std::min<int64_t>((channels + tile - 1) / tile, 65535));
+    integrate_power<<<grid, 256>>>(powers.data_ptr<float>(), samples.data_ptr<float>(), steps, channels, ptr);
+    const auto err = cudaGetLastError();
+    if (err != cudaSuccess) throw std::runtime_error(cudaGetErrorString(err));
+    peak_flags flags{nullptr, nullptr, nullptr, mask.data_ptr<uint8_t>(), ptr, int(steps)};
+    return components(powers, flags, noise_floor, noise, options.snr_threshold, options.neighbor_l1_dist);
 }

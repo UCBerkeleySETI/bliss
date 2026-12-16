@@ -46,4 +46,8 @@ observation_target hit_search(observation_target dedrifted_target, hit_search_op
  */
 cadence hit_search(cadence dedrifted_cadence, hit_search_options options = {});
 
+// Produce hits directly when callers do not need the intermediate drift plane.
+observation_target search_hits(observation_target target, integrate_drifts_options integration,
+                               hit_search_options search);
+
 } // namespace bliss

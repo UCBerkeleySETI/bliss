@@ -1,4 +1,3 @@
-
 #include <drift_search/protohit_search.hpp>
 
 #include <drift_search/connected_components.hpp>
@@ -17,8 +16,11 @@ std::vector<protohit> bliss::protohit_search(bliss::frequency_drift_plane &drift
 
     std::vector<protohit_drift_info> noise_per_drift;
     noise_per_drift.reserve(drift_plane.drift_rate_info().size());
+    // noise_power() reads a scalar back from the device. It is constant
+    // for the entire plane, including trials with different smear widths.
+    const float power = noise_estimate.noise_power();
     for (auto &drift_rate : drift_plane.drift_rate_info()) {
-        float integration_adjusted_noise_power = noise_estimate.noise_power() / std::sqrt(integration_length * drift_rate.desmeared_bins);
+        float integration_adjusted_noise_power = power / std::sqrt(integration_length * drift_rate.desmeared_bins);
         noise_per_drift.push_back(protohit_drift_info{.integration_adjusted_noise=integration_adjusted_noise_power});
     }
 

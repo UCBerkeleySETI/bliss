@@ -33,6 +33,14 @@ struct integrated_flags {
             sigma_clip(bland::ndarray({drifts, channels}, 0, bland::ndarray::datatype::uint32, device))
             {}
 
+    // Only for kernels that write every count, including clipped band edges.
+    struct overwrite_all {};
+    integrated_flags(overwrite_all, int64_t drifts, int64_t channels, bland::ndarray::dev device) :
+            low_spectral_kurtosis({drifts, channels}, bland::ndarray::datatype::uint32, device),
+            high_spectral_kurtosis({drifts, channels}, bland::ndarray::datatype::uint32, device),
+            sigma_clip({drifts, channels}, bland::ndarray::datatype::uint32, device)
+            {}
+
     void set_device(bland::ndarray::dev device) {
         _device = device;
     }

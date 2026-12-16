@@ -1,4 +1,5 @@
 #include "statistical.cuh"
+#include <bland/ops/sigma_clip_cuda.hpp>
 
 #include "bland/ndarray.hpp"
 
@@ -1365,7 +1366,137 @@ struct comparison_reduction_launch_wrapper {
 };
 
 
+// The full-spectrum noise estimate produces a single pair of scalars. Keep
+// the original lane assignment, Kahan corrections and binary reduction tree,
+// but skip N-dimensional index arithmetic for contiguous inputs.
+static bool full_spectrum(const ndarray &a, const std::vector<int64_t> &axes) {
+    auto shape = a.shape();
+    auto strides = a.strides();
+    if (a.dtype() != ndarray::datatype::float32 || axes.size() != shape.size() || a.numel() < 512) return false;
+    int64_t stride = 1;
+    for (int i = static_cast<int>(shape.size()) - 1; i >= 0; --i) {
+        if (strides[i] != stride || std::find(axes.begin(), axes.end(), i) == axes.end()) return false;
+        stride *= shape[i];
+    }
+    return true;
+}
+
+// Each warp can run on a different SM. A lane still consumes the same
+// samples in the same order as the original 512-thread reduction.
+struct spectrum_partials {
+    float sums[512], squares[512];
+    uint32_t counts[512];
+};
+
+template<bool Masked>
+__global__ void spectrum_lanes(spectrum_partials* out, const float* data,
+                               const uint8_t* mask, int64_t n) {
+    const int lane = blockIdx.x * blockDim.x + threadIdx.x;
+    float sum = 0, square = 0, c = 0, c2 = 0;
+    uint32_t count = 0;
+    #pragma unroll 8
+    for (int64_t i = lane; i < n; i += 512) {
+        if (Masked && mask[i]) continue;
+        const auto x = data[i];
+        auto y = x - c;
+        kahan(sum, y);
+        c = y;
+        auto y2 = x * x - c2;
+        kahan(square, y2);
+        c2 = y2;
+        ++count;
+    }
+    // Unmasked reduction scales each lane before summing. Masked
+    // reduction must instead divide by the final count of unflagged bins.
+    out->sums[lane] = Masked ? sum : sum / n;
+    out->squares[lane] = Masked ? square : square / n;
+    if (Masked) out->counts[lane] = count;
+}
+
+template<bool Masked>
+__global__ void spectrum_finish(float* mean, float* stddev, const spectrum_partials* in) {
+    __shared__ float sums[512], squares[512];
+    __shared__ uint32_t counts[512];
+    const int lane = threadIdx.x;
+    sums[lane] = in->sums[lane];
+    squares[lane] = in->squares[lane];
+    if (Masked) counts[lane] = in->counts[lane];
+    __syncthreads();
+    for (int s = blockDim.x / 2; s > 0; s >>= 1) {
+        if (lane < s) {
+            sums[lane] += sums[lane + s];
+            squares[lane] += squares[lane + s];
+            if (Masked) counts[lane] += counts[lane + s];
+        }
+        __syncthreads();
+    }
+    if (lane == 0) {
+        float m = Masked ? sums[0] / counts[0] : sums[0];
+        float s = Masked ? squares[0] / counts[0] : squares[0];
+        *mean = m;
+        *stddev = sqrt(max(0.f, s - m * m));
+    }
+}
+
+static void check_stats(cudaError_t result) {
+    if (result != cudaSuccess) throw std::runtime_error(cudaGetErrorString(result));
+}
+
+template<bool Masked>
+static void spectrum_stats(float* mean, float* stddev, const float* data,
+                           const uint8_t* mask, int64_t n, spectrum_partials* scratch) {
+    spectrum_lanes<Masked><<<16, 32>>>(scratch, data, mask, n);
+    check_stats(cudaGetLastError());
+    spectrum_finish<Masked><<<1, 512>>>(mean, stddev, scratch);
+    check_stats(cudaGetLastError());
+}
+
+__global__ void mark_clipped(uint8_t* mask, const float* samples, int64_t n,
+                             float lower, float upper, uint8_t flag) {
+    for (int64_t i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += blockDim.x * gridDim.x) {
+        const float x = samples[i];
+        mask[i] = flag * (int(x < lower) + int(x > upper));
+    }
+}
+
+ndarray bland::cuda::sigma_clip(const ndarray& data, int iterations, float low, float high, uint8_t flag) {
+    // Keep the two scalars adjacent for one transfer per iteration. Avoid
+    // allocating large temporary arrays for the two comparisons and sum.
+    const auto n = data.numel();
+    ndarray mask(data.shape(), ndarray::datatype::uint8, data.device());
+    ndarray workspace({int64_t(sizeof(spectrum_partials) + 2 * sizeof(float))},
+                      ndarray::datatype::uint8, data.device());
+    auto partials = workspace.data_ptr<spectrum_partials>();
+    auto scalars = reinterpret_cast<float*>(partials + 1);
+    auto samples = data.data_ptr<float>();
+    auto bits = mask.data_ptr<uint8_t>();
+    check_stats(cudaMemset(bits, 0, n));
+    float previous[2] = {};
+    for (int i = 0; i < iterations; ++i) {
+        spectrum_stats<true>(scalars, scalars + 1, samples, bits, n, partials);
+        float current[2];
+        check_stats(cudaMemcpy(current, scalars, sizeof(current), cudaMemcpyDeviceToHost));
+        if (i && std::abs(current[0] - previous[0]) < 1e-6f &&
+                 std::abs(current[1] - previous[1]) < 1e-6f) break;
+        // The original array operations round the products before addition.
+        volatile float left = current[1] * low;
+        volatile float right = current[1] * high;
+        mark_clipped<<<std::min<int64_t>((n + 255) / 256, 8192), 256>>>(
+            bits, samples, n, current[0] - left, current[0] + right, flag);
+        check_stats(cudaGetLastError());
+        previous[0] = current[0];
+        previous[1] = current[1];
+    }
+    return mask;
+}
+
 std::pair<ndarray, ndarray> mean_stddev_wrapper(ndarray mean_out, ndarray stddev_out, const ndarray &a, std::vector<int64_t> reduced_axes) {
+    if (full_spectrum(a, reduced_axes)) {
+        ndarray scratch({int64_t(sizeof(spectrum_partials))}, ndarray::datatype::uint8, a.device());
+        spectrum_stats<false>(mean_out.data_ptr<float>(), stddev_out.data_ptr<float>(), a.data_ptr<float>(),
+                             nullptr, a.numel(), scratch.data_ptr<spectrum_partials>());
+        return {mean_out, stddev_out};
+    }
     // This is mostly a copy of the template stuct of statistical_reduction_wrapper but uses a fixed float dtype and two output arrays
     using out_datatype = float;
     using in_datatype = float;
@@ -1437,6 +1568,12 @@ std::pair<ndarray, ndarray> mean_stddev_wrapper(ndarray mean_out, ndarray stddev
 
 
 std::pair<ndarray, ndarray> mean_stddev_wrapper(ndarray mean_out, ndarray stddev_out, const ndarray &a, const ndarray &mask, std::vector<int64_t> reduced_axes) {
+    if (mask.dtype() == ndarray::datatype::uint8 && full_spectrum(a, reduced_axes) && mask.shape() == a.shape() && mask.strides() == a.strides()) {
+        ndarray scratch({int64_t(sizeof(spectrum_partials))}, ndarray::datatype::uint8, a.device());
+        spectrum_stats<true>(mean_out.data_ptr<float>(), stddev_out.data_ptr<float>(), a.data_ptr<float>(),
+                             mask.data_ptr<uint8_t>(), a.numel(), scratch.data_ptr<spectrum_partials>());
+        return {mean_out, stddev_out};
+    }
     // This is mostly a copy of the template stuct of statistical_reduction_wrapper but uses a fixed float dtype and two output arrays
     using out_datatype = float;
     using in_datatype = float;
